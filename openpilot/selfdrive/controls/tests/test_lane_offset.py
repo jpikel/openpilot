@@ -1,12 +1,14 @@
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.lane_offset import (LaneOffset, LANE_OFFSET_MAX_CM, LOOKAHEAD_TIME, MAX_BIAS_LAT_ACCEL,
                                                           MAX_LEARNED, measure_lane_position, CURVE_GAIN_INIT,
-                                                          CURVE_GAIN_MAX, MAX_CURVE_BIAS)
+                                                          CURVE_GAIN_MAX, MAX_CURVE_BIAS, CURVE_LAT_ACCEL)
+import openpilot.selfdrive.controls.lib.lane_offset as lane_offset_mod
 
 LaneChangeState = log.LaneChangeState
 
@@ -286,6 +288,102 @@ class TestAutoCenterCurve:
     lo = LaneOffset()
     curve_step(lo, make_model_at(0.4), 1.5, steps=500, steering_pressed=True)
     curve_step(lo, make_model_at(0.4, prob=0.3), 1.5, steps=500)
-    curve_step(lo, make_model_at(0.4), 0.5, steps=500)  # between the straight and curve thresholds
     assert lo.curve_gain == CURVE_GAIN_INIT
     assert lo.learned == 0.0
+
+  def test_no_learning_gap(self):
+    # every lat accel feeds one of the two learners
+    assert CURVE_LAT_ACCEL <= lane_offset_mod.STRAIGHT_LAT_ACCEL
+
+
+# Personal: curve release tests
+class TestCurveRelease:
+  def test_full_while_building_and_holding(self):
+    lo = LaneOffset()
+    for i in range(300):  # ramp in over 3 s
+      bias = curve_step(lo, make_model_at(0.0), 1.5 * (i + 1) / 300)
+    assert bias == pytest.approx(-CURVE_GAIN_INIT * 1.5, abs=1e-3)
+    # noisy steady curve: +-7% around the peak keeps it full
+    for i in range(500):
+      la = 1.5 if i % 2 else 1.3
+      bias = curve_step(lo, make_model_at(0.0), la)
+    assert bias == pytest.approx(-CURVE_GAIN_INIT * la, abs=1e-3)
+
+  def test_releases_while_unwinding(self):
+    lo = LaneOffset()
+    curve_step(lo, make_model_at(0.0), 1.5, steps=500)
+    biases = []
+    for i in range(300):  # unwind over 3 s
+      la = 1.5 * (1 - (i + 1) / 300)
+      biases.append((la, curve_step(lo, make_model_at(0.0), la)))
+    # at half the peak the bias is well under half of what a held gain would give
+    mid = min(biases, key=lambda x: abs(x[0] - 0.75))
+    assert abs(mid[1]) < 0.5 * CURVE_GAIN_INIT * 0.75
+    # all but gone well before the curve ends
+    low = min(biases, key=lambda x: abs(x[0] - 0.4))
+    assert abs(low[1]) < 0.1 * CURVE_GAIN_INIT * 0.4
+
+  def test_new_curve_other_direction_is_full(self):
+    lo = LaneOffset()
+    curve_step(lo, make_model_at(0.0), 1.5, steps=500)
+    assert curve_step(lo, make_model_at(0.0), -0.8) == pytest.approx(CURVE_GAIN_INIT * 0.8, abs=1e-3)
+
+  def test_new_curve_same_direction_after_straight(self):
+    lo = LaneOffset()
+    curve_step(lo, make_model_at(0.0), 1.5, steps=500)
+    curve_step(lo, make_model_at(0.0), 0.05, steps=3000)  # 30 s of straight road, the peak decays
+    curve_step(lo, make_model_at(0.0), 1.0, steps=1)
+    assert curve_step(lo, make_model_at(0.0), 1.0) == pytest.approx(-CURVE_GAIN_INIT * 1.0, abs=1e-3)
+
+  def test_peak_reset_on_disengage(self):
+    lo = LaneOffset()
+    curve_step(lo, make_model_at(0.0), 1.5, steps=500)
+    lo.update(False, 30.0, LaneChangeState.off)
+    assert curve_step(lo, make_model_at(0.0), 0.6) == pytest.approx(-CURVE_GAIN_INIT * 0.6, abs=1e-3)
+
+  def test_gain_does_not_learn_while_unwinding(self):
+    lo = LaneOffset()
+    curve_step(lo, make_model_at(0.0), 1.5, steps=500)
+    curve_step(lo, make_model_at(0.0), 1.1)
+    gain = lo.curve_gain  # below 80% of the peak: releasing
+    for i in range(200):  # car outside on the way out of a right curve (inside = right = +)
+      curve_step(lo, make_model_at(-0.4), 1.1 * (1 - (i + 1) / 200) + 0.01)
+    assert lo.curve_gain == gain
+
+
+def simulate_curve(release=True, peak_la=1.5, v=30.0, hold=6.0):
+  """Kinematic car following a right curve (ramp 3 s, hold, ramp 3 s) with a model that feeds forward the road and
+  pure-pursuits back to center. Returns lane positions (+ = right = inside) over time."""
+  lo = LaneOffset()
+  y = psi = 0.0
+  L = v * 2.0
+  ramp = 3.0
+  total = 2 * ramp + hold + 8.0
+  out = []
+  for i in range(int(total / DT_CTRL)):
+    t = i * DT_CTRL
+    road_la = peak_la * float(np.interp(t, [0, ramp, ramp + hold, 2 * ramp + hold], [0, 1, 1, 0]))
+    road_k = road_la / v ** 2
+    # heading relative to the road
+    model_k = road_k + 2.0 * (0.0 - (y + L * psi)) / L ** 2
+    k = model_k + lo.update(True, v, LaneChangeState.off, make_model_at(y), False, True, model_k)
+    if not release:
+      lo.curve_peak = 0.0  # pins the release at 1.0 (old behaviour)
+    psi += v * (k - road_k) * DT_CTRL
+    y += v * psi * DT_CTRL
+    out.append((t, y))
+  return out
+
+
+class TestCurveReleaseClosedLoop:
+  def test_less_outside_at_exit(self):
+    end = 2 * 3.0 + 6.0
+    def mean_pos_through_exit(traj):  # from the start of the unwind to 2 s after the curve
+      ys = [y for t, y in traj if end - 3.0 <= t <= end + 2.0]
+      return sum(ys) / len(ys)
+    new = mean_pos_through_exit(simulate_curve(True))
+    old = mean_pos_through_exit(simulate_curve(False))
+    assert old < 0  # the held bias leaves the car outside (+ = inside of this right curve)
+    # this kinematic model pulls back to its line faster than the real one, so the gain here is small (logs: the exit
+    # drift grows with the outward bias applied through the curve, -0.46/-0.62 correlation on drives 6c/6d)
+    assert new > old, (new, old)
