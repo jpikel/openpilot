@@ -74,10 +74,15 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
-  if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
-    return 1.45
-  elif personality==log.LongitudinalPersonality.aggressive:
+  # XT6 personal trial: three distinct gaps for the distance button. With STOP_DISTANCE (6 m) the gap at
+  # 70 mph is about T_FOLLOW + 0.2 s: aggressive ~1.2 s, standard ~1.45 s (old aggressive), relaxed ~2.0 s.
+  # Stock XT6 ACC at its closest setting follows at ~1.0-1.2 s.
+  if personality==log.LongitudinalPersonality.relaxed:
+    return 1.8
+  elif personality==log.LongitudinalPersonality.standard:
     return 1.25
+  elif personality==log.LongitudinalPersonality.aggressive:
+    return 1.0
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
